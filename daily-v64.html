@@ -48,34 +48,43 @@ const toDateKey=d=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}
 const shiftDate=(key,days)=>{const [y,m,d]=key.split('-').map(Number),x=new Date(y,m-1,d);x.setDate(x.getDate()+days);return toDateKey(x)};
 const shortDate=key=>{const [y,m,d]=key.split('-').map(Number);return `${m}/${d}`};
 function resetDeliveries(){Object.values(centralData).flat().forEach(r=>r[4]=0)}
+let deliverySourceText='今日到貨';
+const plannedDeliveryCacheKey=d=>`kos-planned-delivery-v1-${KitchenStore.current?.id||'store'}-${d}`;
+function deliveryNameKey(s){const n=String(s||'').normalize('NFKC').toLowerCase().replace(/[\s　]/g,'').replace(/[－–—_]/g,'-').replace(/[．.]/g,'').replace(/蕃/g,'番');if(n==='乾醃熟燻畢可培根-(2mm/40mm/切片/公'||n==='乾醃熟燻畢可培根-(2mm/40mm/切片/公斤)')return '乾醃熟燻畢可培根-(2mm/40mm/切片/公斤)';if(/成型漢堡/.test(n)&&(n.includes('200g')||n.includes('100g20顆')||n.includes('10cm')))return 's1-成型漢堡';return n}
 function applyDelivery(x){
   resetDeliveries();
   // V57：Daily 只接受「驗收頁按下完成到貨驗證」時建立的實到明細。
   // 舊 values / valuesByProductCode / expected / 站序 / 產品代碼 / 舊快取一律不得補今日到貨。
   if(!x || x.verified!==true || Number(x.actualLedgerSchema||0)<57 || !Array.isArray(x.actualEntries)) return false;
-  const normName=s=>String(s||'').normalize('NFKC').toLowerCase().replace(/[\s　]/g,'').replace(/[－–—_]/g,'-').replace(/[．.]/g,'').replace(/蕃/g,'番');
-  const deliveryMatchKey=s=>{const n=normName(s);if(n==='乾醃熟燻畢可培根-(2mm/40mm/切片/公'||n==='乾醃熟燻畢可培根-(2mm/40mm/切片/公斤)')return '乾醃熟燻畢可培根-(2mm/40mm/切片/公斤)';if(/成型漢堡/.test(n)&&(n.includes('200g')||n.includes('100g20顆')||n.includes('10cm')))return 's1-成型漢堡';return n};
   const actualByName=new Map();
   for(const entry of x.actualEntries){
-    const name=deliveryMatchKey(entry?.deliveryName);
+    const name=deliveryNameKey(entry?.deliveryName);
     const q=Number(entry?.actual);
     if(name && Number.isFinite(q)) actualByName.set(name,q);
   }
   Object.values(centralData).flat().forEach(row=>{
     const deliveryName=row[7]||row[0];
-    const key=deliveryMatchKey(deliveryName);
+    const key=deliveryNameKey(deliveryName);
     row[4]=actualByName.has(key)?actualByName.get(key):0;
   });
+  deliverySourceText='已驗證實到';
   return true;
 }
-let deliveryLabel='',previousLabel='',dailyContextToken=0;
+function applyPlannedDelivery(x){
+  resetDeliveries();if(!x?.ok||!Array.isArray(x.items))return false;
+  const planned=new Map();x.items.forEach(item=>{const key=deliveryNameKey(item?.name),value=Number(item?.value);if(key&&Number.isFinite(value))planned.set(key,value)});
+  let matched=0;Object.values(centralData).flat().forEach(row=>{const keys=[row[7],row[0]].map(deliveryNameKey).filter(Boolean);for(const key of keys){if(!planned.has(key))continue;row[4]=planned.get(key);matched++;break}});
+  deliverySourceText='叫貨表預定到貨';return matched>0;
+}
+function requestPlannedDelivery(date){return new Promise((resolve,reject)=>{const base=String(window.KITCHEN_SHEETS_SYNC_URL||'').trim();if(!/^https:\/\/script\.google\.com\//.test(base)){reject(Error('尚未設定叫貨表連線'));return}const callback='kosArrivalCallback_'+Date.now()+'_'+Math.random().toString(36).slice(2),script=document.createElement('script'),timer=setTimeout(()=>finish(Error('讀取叫貨表逾時')),12000);function finish(error,data){clearTimeout(timer);try{delete window[callback]}catch(e){}script.remove();error?reject(error):resolve(data)}window[callback]=data=>finish(null,data);script.onerror=()=>finish(Error('無法讀取叫貨表'));script.src=base+'?action=getArrivals&storeId=6603&date='+encodeURIComponent(date)+'&callback='+callback+'&t='+Date.now();document.head.appendChild(script)})}
+let deliveryLabel='',previousLabel='',dailyContextToken=0,arrivalRefreshTimer=null,arrivalRefreshBusy=false;
 function deliveryCacheKey(d){return `kos-delivery-cache-v57-${KitchenStore.current?.id||'store'}-${d}`}
 function applyPreviousSaved(s,saved){centralData[s].forEach((r,i)=>{const row=savedCentralRow(saved,r,i);const a=parseFloat(row?.a),b=parseFloat(row?.b);r[3]=(Number.isFinite(a)||Number.isFinite(b))?(Number.isFinite(a)?a:0)+(Number.isFinite(b)?b:0):null})}
 function preloadDailyContextLocal(d){
-  normalizeCentralMasterNames();resetDeliveries();deliveryLabel=shortDate(d);const prev=shiftDate(d,-1);previousLabel=shortDate(prev);
+  normalizeCentralMasterNames();resetDeliveries();deliverySourceText='今日到貨';deliveryLabel=shortDate(d);const prev=shiftDate(d,-1);previousLabel=shortDate(prev);
   let cachedDelivery=null;try{cachedDelivery=JSON.parse(localStorage.getItem(deliveryCacheKey(d))||'null')}catch(e){}
   if(!cachedDelivery&&importedCentral?.deliveryDate===d)cachedDelivery=importedCentral;
-  if(cachedDelivery)applyDelivery(cachedDelivery);
+  if(cachedDelivery)applyDelivery(cachedDelivery);else{let planned=null;try{planned=JSON.parse(localStorage.getItem(plannedDeliveryCacheKey(d))||'null')}catch(e){}if(planned)applyPlannedDelivery(planned)}
   for(const s of Object.keys(centralData)){
     let saved=null;try{saved=JSON.parse(localStorage.getItem(`kos-daily-v06-central-${s}-${prev}`)||'null')}catch(e){}
     applyPreviousSaved(s,saved);
@@ -85,8 +94,9 @@ async function loadDelivery(d){
   deliveryLabel=shortDate(d);let data=null;
   try{const snap=await db.collection('deliveries').doc(KitchenStore.cloudId(d)).get();if(snap.exists)data=snap.data()}catch(e){console.warn(e)}
   if(!data&&importedCentral?.deliveryDate===d)data=importedCentral;
-  if(data){try{localStorage.setItem(deliveryCacheKey(d),JSON.stringify(data))}catch(e){} resetDeliveries();return applyDelivery(data)}
-  resetDeliveries(); return false;
+  if(data){try{localStorage.setItem(deliveryCacheKey(d),JSON.stringify(data))}catch(e){} resetDeliveries();if(applyDelivery(data))return {ready:true,source:'actual'}}
+  try{const planned=await requestPlannedDelivery(d);if(!planned?.ok)throw Error(planned?.error||'叫貨表讀取失敗');try{localStorage.setItem(plannedDeliveryCacheKey(d),JSON.stringify(planned))}catch(e){}if(applyPlannedDelivery(planned))return {ready:true,source:'planned'}}catch(e){console.warn('叫貨表預定到貨暫時無法讀取',e)}
+  resetDeliveries();deliverySourceText='今日到貨';return {ready:false,source:'none'};
 }
 async function loadPreviousInventory(d){
   normalizeCentralMasterNames();const prev=shiftDate(d,-1);previousLabel=shortDate(prev);
@@ -96,13 +106,25 @@ async function loadPreviousInventory(d){
     if(saved)applyPreviousSaved(s,saved);
   }))
 }
-async function loadDailyContext(d){const token=++dailyContextToken;const [deliveryReady]=await Promise.all([loadDelivery(d),loadPreviousInventory(d)]);return {token,deliveryReady}}
+async function loadDailyContext(d){const token=++dailyContextToken;const [delivery]=await Promise.all([loadDelivery(d),loadPreviousInventory(d)]);return {token,deliveryReady:delivery?.ready,deliverySource:delivery?.source}}
+function arrivalHint(source){return source==='actual'?`✓ 已更新 ${previousLabel} 昨日盤點與 ${deliveryLabel} 已驗證實到，可直接開始盤點。`:source==='planned'?`✓ 已從 6603 叫貨表帶入 ${deliveryLabel} 預定到貨；畫面每 30 秒自動更新，完成驗收後會改顯示實到數字。`:`⚠ ${deliveryLabel} 找不到預定到貨或已驗證實到資料，今日到貨暫以 0 顯示。`}
+function stopArrivalAutoRefresh(){clearInterval(arrivalRefreshTimer);arrivalRefreshTimer=null;arrivalRefreshBusy=false}
+async function refreshArrivalDisplay(expectedStation,date){
+  if(arrivalRefreshBusy||formType!=='central'||station!==expectedStation||$('date').value!==date)return;
+  arrivalRefreshBusy=true;
+  try{
+    const current=collectPayload(),delivery=await loadDelivery(date);
+    if(formType!=='central'||station!==expectedStation||$('date').value!==date)return;
+    render();applyLiveData(current);$('hint').textContent=arrivalHint(delivery?.source);
+  }catch(e){console.warn('到貨數字自動更新失敗',e)}finally{arrivalRefreshBusy=false}
+}
+function startArrivalAutoRefresh(expectedStation,date){stopArrivalAutoRefresh();arrivalRefreshTimer=setInterval(()=>refreshArrivalDisplay(expectedStation,date),30000)}
 
 let formType='',station='',liveUnsubscribe=null,autoSaveTimer=null,applyingRemote=false,summaryUnsubscribers=[],summaryRefreshTimer=null;const $=id=>document.getElementById(id);$('date').value=toDateKey(new Date());
 function chooseType(t){formType=t;$('typeChooser').style.display='none';$('stationChooser').classList.add('active');$('typeTitle').textContent=t==='central'?'央廚每日盤點表':'備料每日盤點表';$('summaryEntry').style.display=t==='central'?'block':'none';if(t==='central'){const d=$('date').value;preloadDailyContextLocal(d);loadDailyContext(d).catch(e=>console.warn('央廚背景資料預載失敗',e))}}
 function backToTypes(){$('stationChooser').classList.remove('active');$('typeChooser').style.display='block';$('summaryEntry').style.display='none';formType=''}
-async function openStation(s){station=s;const d=$('date').value;$('stationChooser').classList.remove('active');$('formPanel').classList.add('active');$('title').textContent=`${names[s]}｜${formType==='central'?'央廚每日盤點':'站上備料盤點'}`;deliveryLabel=shortDate(d);previousLabel=shortDate(shiftDate(d,-1));if(formType==='central')preloadDailyContextLocal(d);$('hint').textContent=formType==='central'?'先顯示本機快取，正在背景更新昨日盤點與今日到貨…':'請依畫面單位輸入目前站上實際庫存，可輸入小數（例如 2.5 盒）。儲存後 Weekly 會依規格換算原物料。';render();load().catch(e=>console.warn('盤點資料暫用本機版本',e));if(formType!=='central')return;try{const ctx=await loadDailyContext(d);if(station!==s)return;$('hint').textContent=ctx?.deliveryReady?`✓ 已更新 ${previousLabel} 昨日盤點與 ${deliveryLabel} 已驗證實到，可直接開始盤點。`:`⚠ ${deliveryLabel} 到貨尚未使用 V57 實到明細確認；今日到貨暫以 0 顯示。請到「央廚到貨驗證」重新按一次完成到貨驗證。`;render()}catch(e){console.warn('每日盤點背景資料暫時無法更新',e);$('hint').textContent='目前雲端讀取較慢，已先使用本機快取；資料會在背景繼續更新。'}}
-function backToStations(){stopLiveSync();$('formPanel').classList.remove('active');$('stationChooser').classList.add('active');station=''}
+async function openStation(s){station=s;const d=$('date').value;$('stationChooser').classList.remove('active');$('formPanel').classList.add('active');$('title').textContent=`${names[s]}｜${formType==='central'?'央廚每日盤點':'站上備料盤點'}`;deliveryLabel=shortDate(d);previousLabel=shortDate(shiftDate(d,-1));if(formType==='central')preloadDailyContextLocal(d);$('hint').textContent=formType==='central'?'先顯示本機快取，正在背景更新昨日盤點與今日到貨…':'請依畫面單位輸入目前站上實際庫存，可輸入小數（例如 2.5 盒）。儲存後 Weekly 會依規格換算原物料。';render();load().catch(e=>console.warn('盤點資料暫用本機版本',e));if(formType!=='central')return;try{const ctx=await loadDailyContext(d);if(station!==s)return;$('hint').textContent=arrivalHint(ctx?.deliverySource);render();startArrivalAutoRefresh(s,d)}catch(e){console.warn('每日盤點背景資料暫時無法更新',e);$('hint').textContent='目前雲端讀取較慢，已先使用本機快取；資料會在背景繼續更新。';startArrivalAutoRefresh(s,d)}}
+function backToStations(){stopArrivalAutoRefresh();stopLiveSync();$('formPanel').classList.remove('active');$('stationChooser').classList.add('active');station=''}
 function stationKey(s,d){return `kos-daily-v06-central-${s}-${d}`}
 function stopSummaryLive(){summaryUnsubscribers.forEach(fn=>fn());summaryUnsubscribers=[];clearTimeout(summaryRefreshTimer)}
 function startSummaryLive(){stopSummaryLive();if(typeof db==='undefined'||!window.KitchenStore)return;const d=$('summaryDate').value;try{summaryUnsubscribers=['cold','pizza','s2','s1'].map(s=>db.collection('dailyInventory').doc(KitchenStore.cloudId(`central-${s}-${d}`)).onSnapshot(snap=>{if(snap.metadata.hasPendingWrites)return;clearTimeout(summaryRefreshTimer);summaryRefreshTimer=setTimeout(renderSummary,120)},e=>console.warn('主管總表即時同步暫停',e)))}catch(e){console.warn('主管總表即時同步暫停',e)}}
@@ -155,7 +177,7 @@ function keepTwoDecimals(el){
   }
   el.value=v;
 }
-function centralCard(r,i){const [name,unit,storage,yesterday,delivery,no]=r,missing=yesterday===null,cfg=conversionConfig(r),expected=missing?'—':fmt(yesterday+delivery);if(cfg){const sourceUnit=cfg.sourceUnit||unit;return `<article class="item ${missing?'warn':''}" data-i="${i}" data-mode="${cfg.mode}" data-afactor="${cfg.aFactor}" data-bfactor="${cfg.bFactor}" data-calcunit="${cfg.calcUnit||unit}"><h3>${no}. ${name}</h3><div class="sub">儲位：${storage}　換算盤點</div><div class="source-row"><div class="source-box">${previousLabel} 昨日盤點<b class="${missing?'missing':''}">${missing?'未提供':fmt(yesterday)} ${sourceUnit}</b></div><div class="source-box">${deliveryLabel} 今日到貨<b>${fmt(delivery)} ${sourceUnit}</b></div><div class="source-box">盤點前應有<b>${expected}${expected==='—'?'':' '+sourceUnit}</b></div></div><div class="validation-grid"><div class="field"><label>${cfg.aLabel}<input inputmode="decimal" class="a" type="text" autocomplete="off" oninput="keepTwoDecimals(this);calcCentral(${i})"></label></div><div class="field"><label>${cfg.bLabel}<input inputmode="decimal" class="b" type="text" autocomplete="off" ${cfg.bDisabled?'disabled value="0"':''} oninput="keepTwoDecimals(this);calcCentral(${i})"></label></div><div class="field"><label>${cfg.totalLabel}<input class="sum" readonly tabindex="-1"></label></div></div><div class="conversion-note">${cfg.note}</div><div class="usage"><span class="used">推算使用量：—</span><span class="status">${missing?'⚠ 昨日數據缺漏':'待輸入'}</span></div></article>`;}return `<article class="item ${missing?'warn':''}" data-i="${i}"><h3>${no}. ${name}</h3><div class="sub">儲位：${storage}　單位：${unit}</div><div class="source-row"><div class="source-box">${previousLabel} 昨日盤點<b class="${missing?'missing':''}">${missing?'未提供':fmt(yesterday)}</b></div><div class="source-box">${deliveryLabel} 今日到貨<b>${fmt(delivery)}</b></div><div class="source-box">盤點前應有<b>${expected}</b></div></div><div class="validation-grid"><div class="field"><label>今日儲位<input inputmode="decimal" class="a" type="text" autocomplete="off" oninput="keepTwoDecimals(this);calcCentral(${i})"></label></div><div class="field"><label>今日站上<input inputmode="decimal" class="b" type="text" autocomplete="off" oninput="keepTwoDecimals(this);calcCentral(${i})"></label></div><div class="field"><label>今日總計<input class="sum" readonly tabindex="-1"></label></div></div><div class="usage"><span class="used">推算使用量：—</span><span class="status">${missing?'⚠ 昨日數據缺漏':'待輸入'}</span></div></article>`}
+function centralCard(r,i){const [name,unit,storage,yesterday,delivery,no]=r,missing=yesterday===null,cfg=conversionConfig(r),expected=missing?'—':fmt(yesterday+delivery);if(cfg){const sourceUnit=cfg.sourceUnit||unit;return `<article class="item ${missing?'warn':''}" data-i="${i}" data-mode="${cfg.mode}" data-afactor="${cfg.aFactor}" data-bfactor="${cfg.bFactor}" data-calcunit="${cfg.calcUnit||unit}"><h3>${no}. ${name}</h3><div class="sub">儲位：${storage}　換算盤點</div><div class="source-row"><div class="source-box">${previousLabel} 昨日盤點<b class="${missing?'missing':''}">${missing?'未提供':fmt(yesterday)} ${sourceUnit}</b></div><div class="source-box">${deliveryLabel} ${deliverySourceText}<b>${fmt(delivery)} ${sourceUnit}</b></div><div class="source-box">盤點前應有<b>${expected}${expected==='—'?'':' '+sourceUnit}</b></div></div><div class="validation-grid"><div class="field"><label>${cfg.aLabel}<input inputmode="decimal" class="a" type="text" autocomplete="off" oninput="keepTwoDecimals(this);calcCentral(${i})"></label></div><div class="field"><label>${cfg.bLabel}<input inputmode="decimal" class="b" type="text" autocomplete="off" ${cfg.bDisabled?'disabled value="0"':''} oninput="keepTwoDecimals(this);calcCentral(${i})"></label></div><div class="field"><label>${cfg.totalLabel}<input class="sum" readonly tabindex="-1"></label></div></div><div class="conversion-note">${cfg.note}</div><div class="usage"><span class="used">推算使用量：—</span><span class="status">${missing?'⚠ 昨日數據缺漏':'待輸入'}</span></div></article>`;}return `<article class="item ${missing?'warn':''}" data-i="${i}"><h3>${no}. ${name}</h3><div class="sub">儲位：${storage}　單位：${unit}</div><div class="source-row"><div class="source-box">${previousLabel} 昨日盤點<b class="${missing?'missing':''}">${missing?'未提供':fmt(yesterday)}</b></div><div class="source-box">${deliveryLabel} ${deliverySourceText}<b>${fmt(delivery)}</b></div><div class="source-box">盤點前應有<b>${expected}</b></div></div><div class="validation-grid"><div class="field"><label>今日儲位<input inputmode="decimal" class="a" type="text" autocomplete="off" oninput="keepTwoDecimals(this);calcCentral(${i})"></label></div><div class="field"><label>今日站上<input inputmode="decimal" class="b" type="text" autocomplete="off" oninput="keepTwoDecimals(this);calcCentral(${i})"></label></div><div class="field"><label>今日總計<input class="sum" readonly tabindex="-1"></label></div></div><div class="usage"><span class="used">推算使用量：—</span><span class="status">${missing?'⚠ 昨日數據缺漏':'待輸入'}</span></div></article>`}
 function prepCard(r,i){if(station==='s2'&&hiddenPrepItems.has(r[0]))return `<article class="item" data-i="${i}" hidden><input class="actual" type="hidden"></article>`;return `<article class="item" data-i="${i}"><h3>${r[0]}</h3><div class="sub">盤點單位：${r[1]||'—'}　效期：${r[2]||'—'}</div><div class="cols"><div class="field"><label>目前站上庫存（${r[1]||'單位'}）<input inputmode="decimal" class="actual" type="number" min="0" step="any" placeholder="0" oninput="calcPrep(${i})"></label></div></div><div class="total"><span>可輸入小數，例如 2.5</span><span class="status">待輸入</span></div></article>`}
 function n(el){const v=parseFloat(el.value);return Number.isFinite(v)?v:0}
 function fmt(v){return Number.isFinite(v)?Number(v.toFixed(2)).toString():'—'}

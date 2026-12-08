@@ -2,8 +2,30 @@
 const SPREADSHEET_ID = '1jDppgUl2RmqnwlmboIjW7p6qJL78njPvkt-wenz758s';
 const ALLOWED_STORE_ID = '6603';
 
-function doGet() {
-  return json_({ ok: true, service: '6603-inventory-sync' });
+function doGet(e) {
+  try {
+    const params = (e && e.parameter) || {};
+    if (params.action !== 'getArrivals') {
+      return output_({ ok: true, service: '6603-inventory-sync' }, params.callback);
+    }
+    if (String(params.storeId) !== ALLOWED_STORE_ID) throw new Error('店別不正確');
+    const date = String(params.date || '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('日期格式不正確');
+
+    const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+    const target = findArrivalTarget_(spreadsheet, date);
+    const result = readArrivalItems_(target.sheet, target.column);
+    return output_({
+      ok: true,
+      date: date,
+      sheet: target.sheet.getName(),
+      column: columnLetter_(target.column),
+      source: 'ordered-arrival',
+      items: result.items
+    }, params.callback);
+  } catch (error) {
+    return output_({ ok: false, error: String(error && error.message || error) }, e && e.parameter && e.parameter.callback);
+  }
 }
 
 function doPost(e) {
@@ -69,6 +91,41 @@ function findTarget_(spreadsheet, dateKey) {
   if (visible.length === 1) return visible[0];
   if (matches.length > 1) throw new Error(dateKey + ' 在多個工作表中重複，已停止寫入');
   return matches[0];
+}
+
+function findArrivalTarget_(spreadsheet, dateKey) {
+  const timeZone = spreadsheet.getSpreadsheetTimeZone() || 'Asia/Taipei';
+  const preferredNames = [weekSheetName_(dateKey), weekSheetName_(shiftDateKey_(dateKey, -7))];
+  for (let index = 0; index < preferredNames.length; index++) {
+    const sheet = spreadsheet.getSheetByName(preferredNames[index]);
+    if (!sheet || /PAR|sample|範本|修改/i.test(sheet.getName())) continue;
+    const lastColumn = Math.min(sheet.getLastColumn(), 220);
+    if (lastColumn < 1 || sheet.getMaxRows() < 3) continue;
+    const headers = sheet.getRange(1, 1, 3, lastColumn).getValues();
+    const matches = [];
+    for (let column = 1; column <= lastColumn; column++) {
+      if (normalize_(headers[2][column - 1]) !== normalize_('到貨日')) continue;
+      if (dateKey_(headers[1][column - 1], timeZone) === dateKey) matches.push(column);
+    }
+    if (matches.length > 1) throw new Error(dateKey + ' 在「' + sheet.getName() + '」有多個到貨欄，已停止讀取');
+    if (matches.length === 1) return { sheet: sheet, column: matches[0] };
+  }
+  throw new Error('找不到 ' + dateKey + ' 對應的到貨日欄');
+}
+
+function readArrivalItems_(sheet, targetColumn) {
+  const firstRow = 4;
+  const lastRow = Math.max(firstRow, sheet.getLastRow());
+  const names = sheet.getRange(firstRow, 4, lastRow - firstRow + 1, 1).getDisplayValues();
+  const values = sheet.getRange(firstRow, targetColumn, lastRow - firstRow + 1, 1).getValues();
+  const items = [];
+  for (let index = 0; index < names.length; index++) {
+    const name = String(names[index][0] || '').trim();
+    const value = values[index][0];
+    if (!name || typeof value !== 'number' || !isFinite(value) || value < 0) continue;
+    items.push({ name: name, value: Number(value) });
+  }
+  return { items: items };
 }
 
 function writeItems_(sheet, targetColumn, items) {
@@ -163,6 +220,15 @@ function json_(payload) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
+function output_(payload, callback) {
+  const callbackName = String(callback || '');
+  if (/^[A-Za-z_$][0-9A-Za-z_$]*$/.test(callbackName)) {
+    return ContentService.createTextOutput(callbackName + '(' + JSON.stringify(payload) + ');')
+      .setMimeType(ContentService.MimeType.JAVASCRIPT);
+  }
+  return json_(payload);
+}
+
 function weekSheetName_(dateKey) {
   const parts = String(dateKey).split('-').map(Number);
   const start = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
@@ -171,6 +237,13 @@ function weekSheetName_(dateKey) {
   const end = new Date(start.getTime() + 6 * 86400000);
   return pad2_(start.getUTCMonth() + 1) + pad2_(start.getUTCDate()) + '-' +
     pad2_(end.getUTCMonth() + 1) + pad2_(end.getUTCDate());
+}
+
+function shiftDateKey_(dateKey, days) {
+  const parts = String(dateKey).split('-').map(Number);
+  const date = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+  date.setUTCDate(date.getUTCDate() + Number(days || 0));
+  return Utilities.formatDate(date, 'UTC', 'yyyy-MM-dd');
 }
 
 function testDryRun() {
@@ -223,4 +296,22 @@ function testSameValueWrite() {
     }
   }
   throw new Error('找不到可安全進行原值回寫測試的數字儲存格');
+}
+
+function testReadArrivals() {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  const date = '2026-12-09';
+  const target = findArrivalTarget_(spreadsheet, date);
+  const result = readArrivalItems_(target.sheet, target.column);
+  const output = {
+    ok: true,
+    mode: 'read-only-arrivals',
+    date: date,
+    sheet: target.sheet.getName(),
+    column: columnLetter_(target.column),
+    itemCount: result.items.length,
+    nonZero: result.items.filter(function(item) { return item.value > 0; }).slice(0, 8)
+  };
+  console.log(JSON.stringify(output));
+  return output;
 }
