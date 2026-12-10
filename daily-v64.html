@@ -251,8 +251,8 @@ function applyLiveData(x){applyingRemote=true;$('person').value=x?.person||'';[.
 function liveRef(){return db.collection('dailyInventory').doc(KitchenStore.cloudId(`${formType}-${station}-${$('date').value}`))}
 function stopLiveSync(){if(liveUnsubscribe){liveUnsubscribe();liveUnsubscribe=null}clearTimeout(autoSaveTimer)}
 function payloadTime(x){const t=Date.parse(x?.updatedAtLocal||'');return Number.isFinite(t)?t:0}
-function payloadHasValues(x){return (x?.rows||[]).some(r=>x?.formType==='central'
-  ?String(r?.rawA??r?.a??'')!==''||String(r?.rawB??r?.b??'')!==''
+function payloadHasValues(x){const centralLike=x?.formType==='central'||formType==='central';return (x?.rows||[]).some(r=>centralLike
+  ?String(r?.rawA??r?.aPacks??r?.a??'')!==''||String(r?.rawB??r?.bPacks??r?.b??'')!==''
   :String(r?.actual??'')!=='')}
 function saveLocalSnapshot(showMessage=false){
   if(applyingRemote||!station)return false;
