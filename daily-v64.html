@@ -284,9 +284,10 @@ function startLiveSync(){
     // 舊版競速問題可能留下「全空白但標為待同步」的快取；若雲端已有數字，
     // 這種空白快取不是真正盤點，必須自動捨棄，讓使用者立即看到雲端資料。
     const pending=localStorage.getItem(key()+':pending')==='1';
-    const staleBlank=pending&&local&&!payloadHasValues(local)&&payloadHasValues(remote);
+    const localWouldWin=local&&(pending||payloadTime(local)>payloadTime(remote));
+    const staleBlank=localWouldWin&&!payloadHasValues(local)&&payloadHasValues(remote);
     if(staleBlank){try{localStorage.removeItem(key()+':pending')}catch(e){}}
-    else if(local&&(pending||payloadTime(local)>payloadTime(remote))){scheduleCloudRetry();return}
+    else if(localWouldWin){scheduleCloudRetry();return}
     try{localStorage.setItem(key(),JSON.stringify(remote));localStorage.removeItem(key()+':pending')}catch(e){}
     applyLiveData(remote);$('hint').dataset.live='1';
   },e=>console.warn('即時同步暫停，使用本機快取',e));
