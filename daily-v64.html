@@ -123,7 +123,29 @@ function startArrivalAutoRefresh(expectedStation,date){stopArrivalAutoRefresh();
 let formType='',station='',liveUnsubscribe=null,autoSaveTimer=null,applyingRemote=false,summaryUnsubscribers=[],summaryRefreshTimer=null;const $=id=>document.getElementById(id);$('date').value=toDateKey(new Date());
 function chooseType(t){formType=t;$('typeChooser').style.display='none';$('stationChooser').classList.add('active');$('typeTitle').textContent=t==='central'?'央廚每日盤點表':'備料每日盤點表';$('summaryEntry').style.display=t==='central'?'block':'none';if(t==='central'){const d=$('date').value;preloadDailyContextLocal(d);loadDailyContext(d).catch(e=>console.warn('央廚背景資料預載失敗',e))}}
 function backToTypes(){$('stationChooser').classList.remove('active');$('typeChooser').style.display='block';$('summaryEntry').style.display='none';formType=''}
-async function openStation(s){station=s;const d=$('date').value;$('stationChooser').classList.remove('active');$('formPanel').classList.add('active');$('title').textContent=`${names[s]}｜${formType==='central'?'央廚每日盤點':'站上備料盤點'}`;deliveryLabel=shortDate(d);previousLabel=shortDate(shiftDate(d,-1));if(formType==='central')preloadDailyContextLocal(d);$('hint').textContent=formType==='central'?'先顯示本機快取，正在背景更新昨日盤點與今日到貨…':'請依畫面單位輸入目前站上實際庫存，可輸入小數（例如 2.5 盒）。儲存後 Weekly 會依規格換算原物料。';render();load().catch(e=>console.warn('盤點資料暫用本機版本',e));if(formType!=='central')return;try{const ctx=await loadDailyContext(d);if(station!==s)return;$('hint').textContent=arrivalHint(ctx?.deliverySource);render();startArrivalAutoRefresh(s,d)}catch(e){console.warn('每日盤點背景資料暫時無法更新',e);$('hint').textContent='目前雲端讀取較慢，已先使用本機快取；資料會在背景繼續更新。';startArrivalAutoRefresh(s,d)}}
+async function openStation(s){
+  station=s;const d=$('date').value;
+  $('stationChooser').classList.remove('active');$('formPanel').classList.add('active');
+  $('title').textContent=`${names[s]}｜${formType==='central'?'央廚每日盤點':'站上備料盤點'}`;
+  deliveryLabel=shortDate(d);previousLabel=shortDate(shiftDate(d,-1));
+  if(formType==='central')preloadDailyContextLocal(d);
+  $('hint').textContent=formType==='central'?'先顯示本機快取，正在背景更新昨日盤點與今日到貨…':'請依畫面單位輸入目前站上實際庫存，可輸入小數（例如 2.5 盒）。儲存後 Weekly 會依規格換算原物料。';
+  render();load().catch(e=>console.warn('盤點資料暫用本機版本',e));
+  if(formType!=='central')return;
+  try{
+    const ctx=await loadDailyContext(d);if(station!==s)return;
+    // 雲端盤點可能比到貨資料更早完成載入。更新到貨欄位需要重畫卡片，
+    // 但必須先保存目前畫面，否則重畫會讓已載入的盤點數字看起來全部消失。
+    const current=collectPayload();
+    $('hint').textContent=arrivalHint(ctx?.deliverySource);
+    render();applyLiveData(current);
+    startArrivalAutoRefresh(s,d);
+  }catch(e){
+    console.warn('每日盤點背景資料暫時無法更新',e);
+    $('hint').textContent='目前雲端讀取較慢，已先使用本機快取；資料會在背景繼續更新。';
+    startArrivalAutoRefresh(s,d);
+  }
+}
 function backToStations(){stopArrivalAutoRefresh();stopLiveSync();$('formPanel').classList.remove('active');$('stationChooser').classList.add('active');station=''}
 function stationKey(s,d){return `kos-daily-v06-central-${s}-${d}`}
 function stopSummaryLive(){summaryUnsubscribers.forEach(fn=>fn());summaryUnsubscribers=[];clearTimeout(summaryRefreshTimer)}
@@ -232,6 +254,16 @@ function payloadTime(x){const t=Date.parse(x?.updatedAtLocal||'');return Number.
 function saveLocalSnapshot(showMessage=false){
   if(applyingRemote||!station)return false;
   let payload;try{payload=collectPayload()}catch(e){console.error(e);return false}
+  // 防止背景重畫或載入競速產生的全空白表單覆蓋既有盤點。
+  // 真正要刪除整日資料仍應使用「清除今日」。
+  const hasValues=x=>(x?.rows||[]).some(r=>formType==='central'
+    ?String(r?.rawA??r?.a??'')!==''||String(r?.rawB??r?.b??'')!==''
+    :String(r?.actual??'')!=='');
+  let existing=null;try{existing=JSON.parse(localStorage.getItem(key())||'null')}catch(e){}
+  if(!hasValues(payload)&&hasValues(existing)){
+    if(showMessage)showSaveStatus('⚠ 已阻擋空白畫面覆蓋；原盤點資料仍保留。請重新開啟此工作站。','bad');
+    return existing;
+  }
   try{localStorage.setItem(key(),JSON.stringify(payload));localStorage.setItem(key()+':pending','1')}catch(e){console.error(e);if(showMessage)showSaveStatus('⚠ 本機儲存失敗，請勿離開此頁。','bad');return false}
   if(showMessage)showSaveStatus('✓ 本機已存・雲端同步中…','wait');
   return payload;
