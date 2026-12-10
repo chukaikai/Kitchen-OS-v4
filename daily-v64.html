@@ -265,6 +265,11 @@ function saveLocalSnapshot(showMessage=false){
     if(showMessage)showSaveStatus('⚠ 已阻擋空白畫面覆蓋；原盤點資料仍保留。請重新開啟此工作站。','bad');
     return existing;
   }
+  if(!payloadHasValues(payload)){
+    try{localStorage.setItem(key(),JSON.stringify(payload));localStorage.removeItem(key()+':pending')}catch(e){console.error(e)}
+    if(showMessage)showSaveStatus('尚未輸入盤點數字，未送出空白資料。','wait');
+    return payload;
+  }
   try{localStorage.setItem(key(),JSON.stringify(payload));localStorage.setItem(key()+':pending','1')}catch(e){console.error(e);if(showMessage)showSaveStatus('⚠ 本機儲存失敗，請勿離開此頁。','bad');return false}
   if(showMessage)showSaveStatus('✓ 本機已存・雲端同步中…','wait');
   return payload;
@@ -298,8 +303,14 @@ function showSaveStatus(text,kind='ok'){const el=$('saveStatus');if(!el)return;e
 let cloudRetryTimer=null,cloudSaving=false;
 async function pushPendingToCloud(showMessage=false){
   if(cloudSaving||!station)return false;
+  if(localStorage.getItem(key()+':pending')!=='1')return false;
   let payload=null;try{payload=JSON.parse(localStorage.getItem(key())||'null')}catch(e){}
   if(!payload)return false;
+  if(!payloadHasValues(payload)){
+    localStorage.removeItem(key()+':pending');
+    if(showMessage)showSaveStatus('尚未輸入盤點數字，已阻擋空白資料送往雲端。','wait');
+    return false;
+  }
   cloudSaving=true;
   try{
     if(typeof db==='undefined'||!window.KitchenStore||typeof KitchenStore.cloudId!=='function')throw new Error('cloud unavailable');
