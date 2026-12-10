@@ -251,16 +251,16 @@ function applyLiveData(x){applyingRemote=true;$('person').value=x?.person||'';[.
 function liveRef(){return db.collection('dailyInventory').doc(KitchenStore.cloudId(`${formType}-${station}-${$('date').value}`))}
 function stopLiveSync(){if(liveUnsubscribe){liveUnsubscribe();liveUnsubscribe=null}clearTimeout(autoSaveTimer)}
 function payloadTime(x){const t=Date.parse(x?.updatedAtLocal||'');return Number.isFinite(t)?t:0}
+function payloadHasValues(x){return (x?.rows||[]).some(r=>x?.formType==='central'
+  ?String(r?.rawA??r?.a??'')!==''||String(r?.rawB??r?.b??'')!==''
+  :String(r?.actual??'')!=='')}
 function saveLocalSnapshot(showMessage=false){
   if(applyingRemote||!station)return false;
   let payload;try{payload=collectPayload()}catch(e){console.error(e);return false}
   // 防止背景重畫或載入競速產生的全空白表單覆蓋既有盤點。
   // 真正要刪除整日資料仍應使用「清除今日」。
-  const hasValues=x=>(x?.rows||[]).some(r=>formType==='central'
-    ?String(r?.rawA??r?.a??'')!==''||String(r?.rawB??r?.b??'')!==''
-    :String(r?.actual??'')!=='');
   let existing=null;try{existing=JSON.parse(localStorage.getItem(key())||'null')}catch(e){}
-  if(!hasValues(payload)&&hasValues(existing)){
+  if(!payloadHasValues(payload)&&payloadHasValues(existing)){
     if(showMessage)showSaveStatus('⚠ 已阻擋空白畫面覆蓋；原盤點資料仍保留。請重新開啟此工作站。','bad');
     return existing;
   }
@@ -281,7 +281,12 @@ function startLiveSync(){
     const raw=snap.data(),remote=migrateLegacyCentralPayload(raw);
     let local=null;try{local=JSON.parse(localStorage.getItem(key())||'null')}catch(e){}
     // 本機較新或仍待上傳：保留本機，避免舊雲端快照把剛輸入的數字洗掉。
-    if(local&&(localStorage.getItem(key()+':pending')==='1'||payloadTime(local)>payloadTime(remote))){scheduleCloudRetry();return}
+    // 舊版競速問題可能留下「全空白但標為待同步」的快取；若雲端已有數字，
+    // 這種空白快取不是真正盤點，必須自動捨棄，讓使用者立即看到雲端資料。
+    const pending=localStorage.getItem(key()+':pending')==='1';
+    const staleBlank=pending&&local&&!payloadHasValues(local)&&payloadHasValues(remote);
+    if(staleBlank){try{localStorage.removeItem(key()+':pending')}catch(e){}}
+    else if(local&&(pending||payloadTime(local)>payloadTime(remote))){scheduleCloudRetry();return}
     try{localStorage.setItem(key(),JSON.stringify(remote));localStorage.removeItem(key()+':pending')}catch(e){}
     applyLiveData(remote);$('hint').dataset.live='1';
   },e=>console.warn('即時同步暫停，使用本機快取',e));
