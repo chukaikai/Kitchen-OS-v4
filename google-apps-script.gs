@@ -5,6 +5,11 @@ const ALLOWED_STORE_ID = '6603';
 function doGet(e) {
   try {
     const params = (e && e.parameter) || {};
+    if (params.action === 'getSyncReceipt') {
+      if (String(params.storeId) !== ALLOWED_STORE_ID || !validRequestId_(params.requestId)) throw new Error('回執識別不正確');
+      const receipt = CacheService.getScriptCache().get('syncReceipt:' + params.requestId);
+      return output_(receipt ? JSON.parse(receipt) : {requestId:params.requestId,state:'pending'}, params.callback);
+    }
     if (params.action !== 'getArrivals') {
       return output_({ ok: true, service: '6603-inventory-sync' }, params.callback);
     }
@@ -28,41 +33,52 @@ function doGet(e) {
   }
 }
 
+function validRequestId_(id) { return /^[A-Za-z0-9_-]{8,100}$/.test(String(id || '')); }
+
 function doPost(e) {
   const lock = LockService.getScriptLock();
+  let body = {}, receipt;
   try {
-    lock.waitLock(10000);
-    const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     validatePayload_(body);
+    lock.waitLock(10000);
+    const properties = PropertiesService.getScriptProperties();
+    const revisionKey = 'inv2:' + body.date + ':' + body.station;
+    const previous = JSON.parse(properties.getProperty(revisionKey) || 'null');
+    const fingerprint = Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, JSON.stringify(body.items)));
+    if (previous && body.revision < previous.revision) throw new Error('舊版次已拒絕，請重新讀取最新 Kitchen OS 數字');
+    if (previous && body.revision === previous.revision && fingerprint !== previous.fingerprint) throw new Error('相同版次的資料不同，停止回寫，請主管確認');
 
     const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
     const target = findTarget_(spreadsheet, body.date);
-    const result = writeItems_(target.sheet, target.column, body.items);
-    SpreadsheetApp.flush();
-
-    return json_({
-      ok: true,
-      sheet: target.sheet.getName(),
-      column: columnLetter_(target.column),
-      written: result.written,
-      missing: result.missing,
-      conflicts: result.conflicts
-    });
+    // Validate every requested cell before changing any; don't overwrite
+    // formulas, ambiguous names, unmatched items or the same cell twice.
+    const plan = planItems_(target.sheet, target.column, body.items);
+    if (plan.missing.length || plan.conflicts.length) throw new Error('找不到或重複對應品項：' + plan.missing.concat(plan.conflicts).join('、'));
+    // Fence the newest attempted revision before any write. Even after a
+    // partial interruption, a delayed older request cannot overwrite it.
+    properties.setProperty(revisionKey, JSON.stringify({revision:body.revision,fingerprint}));
+    const result = writeItems_(target.sheet, target.column, plan);
+    receipt = {ok:true,verified:true,sheet:target.sheet.getName(),column:columnLetter_(target.column),written:result.written};
   } catch (error) {
-    return json_({ ok: false, error: String(error && error.message || error) });
+    receipt = {ok:false,verified:false,error:String(error && error.message || error)};
   } finally {
+    receipt = Object.assign(receipt || {ok:false,verified:false}, {requestId:body.requestId,date:body.date,station:body.station,revision:body.revision,state:'done'});
+    try { if (validRequestId_(body.requestId)) CacheService.getScriptCache().put('syncReceipt:' + body.requestId, JSON.stringify(receipt), 600); } catch (ignore) {}
     try { lock.releaseLock(); } catch (ignore) {}
   }
+  return json_(receipt);
 }
 
 function validatePayload_(body) {
-  if (body.action !== 'syncInventory') throw new Error('不支援的操作');
+  if (body.action !== 'syncInventory' || body.protocol !== 2) throw new Error('請更新至 V64.11 盤點頁面後重試');
   if (String(body.storeId) !== ALLOWED_STORE_ID) throw new Error('店別不正確');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(body.date || ''))) throw new Error('日期格式不正確');
-  if (!Array.isArray(body.items) || !body.items.length) throw new Error('沒有可寫入的盤點資料');
-  if (body.items.length > 150) throw new Error('品項數量超過限制');
+  const st = {cold:'冷台',pizza:'PIZZA',s1:'S1',s2:'S2'}[body.station];
+  if (!st || !validRequestId_(body.requestId) || !Number.isSafeInteger(body.revision) || body.revision < 0) throw new Error('工作站或版本識別不正確');
+  if (!Array.isArray(body.items) || body.items.length > 150) throw new Error('品項數量不正確');
   body.items.forEach(function(item) {
-    if (!item || typeof item.name !== 'string') throw new Error('品項名稱缺漏');
+    if (!item || typeof item.name !== 'string' || !item.name.trim() || item.station !== st) throw new Error('品項名稱或工作站不正確');
     if (typeof item.value !== 'number' || !isFinite(item.value) || item.value < 0) throw new Error('盤點數字不正確：' + item.name);
   });
 }
@@ -128,58 +144,40 @@ function readArrivalItems_(sheet, targetColumn) {
   return { items: items };
 }
 
-function writeItems_(sheet, targetColumn, items) {
+function planItems_(sheet, targetColumn, items) {
   const firstRow = 4;
   const lastRow = Math.max(firstRow, sheet.getLastRow());
-  const itemNames = sheet.getRange(firstRow, 4, lastRow - firstRow + 1, 1).getDisplayValues();
-  const rowMap = {};
-  itemNames.forEach(function(row, index) {
-    const key = normalize_(row[0]);
-    if (!key) return;
-    if (!rowMap[key]) rowMap[key] = [];
-    rowMap[key].push(firstRow + index);
+  const itemNames = sheet.getRange(firstRow, 4, lastRow-firstRow+1, 1).getDisplayValues();
+  const rowMap = Object.create(null);
+  itemNames.forEach(function(row,index) {
+    const key=normalize_(row[0]);if(!key)return;
+    (rowMap[key]||(rowMap[key]=[])).push(firstRow+index);
   });
-
-  const range = sheet.getRange(firstRow, targetColumn, lastRow - firstRow + 1, 1);
-  const values = range.getValues();
-  const formulas = range.getFormulas();
-  const missing = [];
-  const conflicts = [];
-  let written = 0;
-
-  items.forEach(function(item) {
-    const aliases = [item.name].concat(Array.isArray(item.aliases) ? item.aliases : []);
-    const rows = [];
-    aliases.forEach(function(alias) {
-      (rowMap[normalize_(alias)] || []).forEach(function(row) {
-        if (rows.indexOf(row) === -1) rows.push(row);
-      });
-    });
-    // 少數表格品名會多一行叫貨備註，或省略包裝尾碼；只在完全沒有
-    // 精確結果時使用唯一的前綴配對，避免排序變動後寫錯列。
-    if (!rows.length) {
-      aliases.forEach(function(alias) {
-        const aliasKey = normalize_(alias);
-        Object.keys(rowMap).forEach(function(sheetKey) {
-          if (sheetKey.indexOf(aliasKey) !== 0 && aliasKey.indexOf(sheetKey) !== 0) return;
-          rowMap[sheetKey].forEach(function(row) {
-            if (rows.indexOf(row) === -1) rows.push(row);
-          });
-        });
-      });
-    }
-    if (!rows.length) { missing.push(item.name); return; }
-    if (rows.length > 1) { conflicts.push(item.name); return; }
-    values[rows[0] - firstRow][0] = Number(item.value);
-    formulas[rows[0] - firstRow][0] = '';
-    written++;
+  const formulas=sheet.getRange(firstRow,targetColumn,lastRow-firstRow+1,1).getFormulas();
+  const missing=[],conflicts=[],writes=[],used=new Set();
+  items.forEach(function(item){
+    const aliases=[item.name].concat(Array.isArray(item.aliases)?item.aliases:[]).map(normalize_).filter(Boolean);
+    const rows=new Set();
+    aliases.forEach(alias=>(rowMap[alias]||[]).forEach(row=>rows.add(row)));
+    if(!rows.size)aliases.forEach(alias=>Object.keys(rowMap).forEach(key=>{
+      if(key.indexOf(alias)===0||alias.indexOf(key)===0)rowMap[key].forEach(row=>rows.add(row));
+    }));
+    if(!rows.size){missing.push(item.name);return}
+    const row=Array.from(rows)[0];
+    if(rows.size!==1||used.has(row)||formulas[row-firstRow][0]){conflicts.push(item.name);return}
+    used.add(row);writes.push({row,value:item.value,name:item.name});
   });
+  return {writes,missing,conflicts};
+}
 
-  const output = values.map(function(row, index) {
-    return [formulas[index][0] || row[0]];
-  });
-  range.setValues(output);
-  return { written: written, missing: missing, conflicts: conflicts };
+function writeItems_(sheet, targetColumn, plan) {
+  // Write only matched cells. Previously the entire column was overwritten,
+  // including unrelated stations and any concurrent edits.
+  plan.writes.forEach(item=>sheet.getRange(item.row,targetColumn).setValue(item.value));
+  SpreadsheetApp.flush();
+  const mismatches=plan.writes.filter(item=>sheet.getRange(item.row,targetColumn).getValue()!==item.value);
+  if(mismatches.length)throw new Error('回填反查不一致：'+mismatches.map(item=>item.name).join('、'));
+  return {written:plan.writes.length};
 }
 
 function dateKey_(value, timeZone) {
