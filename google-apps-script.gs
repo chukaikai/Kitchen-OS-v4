@@ -95,6 +95,11 @@ function findTarget_(spreadsheet, dateKey) {
     for (let column = 1; column <= lastColumn; column++) {
       if (normalize_(rows[2][column - 1]).indexOf('盤點庫存') === -1) continue;
       for (let candidate = Math.max(1, column - 3); candidate <= column; candidate++) {
+        // A delivery date can be just three columns before the inventory
+        // column (e.g. H2 = 12/30, K3 = 12/29 inventory). Only the
+        // estimate/date anchor or the inventory header itself identifies a count.
+        const heading = normalize_(rows[2][candidate - 1]);
+        if (heading !== '預估' && heading !== '盤點庫存') continue;
         if (dateKey_(rows[1][candidate - 1], timeZone) === dateKey) {
           matches.push({ sheet: sheet, column: column });
           break;
@@ -105,7 +110,7 @@ function findTarget_(spreadsheet, dateKey) {
   if (!matches.length) throw new Error('找不到 ' + dateKey + ' 對應的盤點庫存欄');
   const visible = matches.filter(function(match) { return !match.sheet.isSheetHidden(); });
   if (visible.length === 1) return visible[0];
-  if (matches.length > 1) throw new Error(dateKey + ' 在多個工作表中重複，已停止寫入');
+  if (matches.length > 1) throw new Error(dateKey + ' 有多個盤點庫存欄，已停止寫入');
   return matches[0];
 }
 
@@ -312,4 +317,16 @@ function testReadArrivals() {
   };
   console.log(JSON.stringify(output));
   return output;
+}
+
+// Read-only production diagnostic: no inventory or order data is modified.
+function testCrossWeekInventoryTarget() {
+  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
+  const dates = ['2026-12-28', '2026-12-29', '2026-12-30', '2027-01-01', '2027-01-04'];
+  const result = dates.map(function(date) {
+    const target = findTarget_(spreadsheet, date);
+    return {date: date, sheet: target.sheet.getName(), column: columnLetter_(target.column)};
+  });
+  console.log(JSON.stringify(result));
+  return result;
 }
